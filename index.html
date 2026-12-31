@@ -1,0 +1,318 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Figure Cropper</title>
+<style>
+body{margin:0;font-family:system-ui,sans-serif;display:flex;flex-direction:column;height:100dvh;background:#222;color:#eee}
+header{display:flex;flex-wrap:wrap;gap:6px;padding:8px;align-items:center}
+button,input{font-size:16px;padding:8px 10px}
+main{flex:1;display:flex;min-height:0}
+#list{width:150px;overflow-y:auto;padding:6px}
+.item{margin-bottom:10px;border:3px solid transparent;font-size:12px;text-align:center;cursor:pointer;overflow-wrap:anywhere}
+.item.sel{border-color:#0af}.item.missing span{color:#fc0}
+.pic{position:relative;display:inline-block}.pic img{display:block;max-width:130px;max-height:150px}
+.mark{position:absolute;border:2px solid red;box-sizing:border-box}
+#stage{flex:1;display:flex;align-items:center;justify-content:center;overflow:hidden;padding:14px;touch-action:none}
+#wrap{position:relative;display:none;user-select:none}
+#view{display:block;pointer-events:none}
+#box{position:absolute;border:2px solid #0af;box-sizing:border-box;box-shadow:0 0 0 9999px #0008;cursor:move}
+#box i{position:absolute;width:26px;height:26px;margin:-13px;border-radius:50%;background:#fff;border:3px solid #0af;box-sizing:border-box}
+</style>
+</head>
+<body>
+<header>
+  <button id="addBtn">Add images</button><input id="files" type="file" accept="image/*" multiple hidden>
+  <button id="prev">◀</button><button id="next">▶</button>
+  <button id="auto">Auto crop</button><button id="full">No crop</button><button id="del">Remove</button>
+  <button id="ocr">Run OCR</button>
+  <input id="name" placeholder="File name" size="16">
+  <button id="save">Save to folder</button><button id="zip">Save ZIP</button>
+  <span id="status">Add your screenshots to start.</span>
+</header>
+<main>
+  <div id="list"></div>
+  <div id="stage"><div id="wrap"><img id="view" alt=""><div id="box"></div></div></div>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const items = [];
+let cur = -1, drag = null, busy = false, url = null;
+const say = t => $('status').textContent = t;
+const clamp = (v, a, b) => Math.min(Math.max(v, a), b);
+
+function canvas(w, h) {
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(w)); c.height = Math.max(1, Math.round(h));
+  return c;
+}
+
+// Longest run of rows/columns that are not mostly black (small gaps allowed)
+function longest(flags) {
+  const gap = flags.length * 0.02;
+  let best = [0, 0], start = -1, end = -1;
+  flags.forEach((on, i) => {
+    if (!on) return;
+    if (start < 0 || i - end > gap) start = i;
+    end = i + 1;
+    if (end - start > best[1] - best[0]) best = [start, end];
+  });
+  return best;
+}
+
+function findPage(bmp) {
+  const s = Math.min(1, 600 / Math.max(bmp.width, bmp.height));
+  const c = canvas(bmp.width * s, bmp.height * s), g = c.getContext('2d');
+  g.drawImage(bmp, 0, 0, c.width, c.height);
+  const d = g.getImageData(0, 0, c.width, c.height).data, W = c.width, H = c.height;
+  const lit = (x, y) => { const p = (y * W + x) * 4; return Math.max(d[p], d[p+1], d[p+2]) > 40; };
+  const rows = Array.from({length: H}, (_, y) => {
+    let n = 0; for (let x = 0; x < W; x++) n += lit(x, y); return n > W * 0.15;
+  });
+  const [t, b] = longest(rows);
+  const cols = Array.from({length: W}, (_, x) => {
+    let n = 0; for (let y = t; y < b; y++) n += lit(x, y); return n > (b - t) * 0.15;
+  });
+  const [l, r] = longest(cols);
+  if (r - l < W * 0.2 || b - t < H * 0.2) return {l: 0, t: 0, r: 1, b: 1};
+  return {l: l / W, t: t / H, r: r / W, b: b / H};
+}
+
+async function add(files) {
+  const list = [...files].sort((a, b) => a.name.localeCompare(b.name, undefined, {numeric: true}));
+  const first = items.length;
+  let n = 0, failed = 0;
+  for (const file of list) {
+    say(`Loading ${++n}/${list.length}...`);
+    try {
+      const bmp = await createImageBitmap(file);
+      const s = Math.min(1, 150 / Math.max(bmp.width, bmp.height));
+      const c = canvas(bmp.width * s, bmp.height * s);
+      c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+      const item = {file, box: findPage(bmp), name: '', manual: false, read: false, thumb: c.toDataURL('image/jpeg', 0.7)};
+      bmp.close();
+      items.push(item); makeThumb(item);
+    } catch { failed++; }
+  }
+  say(`${items.length} images loaded.` + (failed ? ` ${failed} could not be read.` : ''));
+  if (items.length > first) select(first);
+}
+
+function makeThumb(item) {
+  const el = document.createElement('div');
+  el.className = 'item missing';
+  el.innerHTML = '<div class="pic"><img><div class="mark"></div></div><br><span></span>';
+  el.querySelector('img').src = item.thumb;
+  el.onclick = () => select(items.indexOf(item));
+  item.el = el; $('list').append(el); refresh(item);
+}
+
+function place(el, {l, t, r, b}) {
+  Object.assign(el.style, {left: l*100+'%', top: t*100+'%', width: (r-l)*100+'%', height: (b-t)*100+'%'});
+}
+
+function refresh(item) {
+  place(item.el.querySelector('.mark'), item.box);
+  item.el.querySelector('span').textContent = item.name || item.file.name;
+  item.el.classList.toggle('missing', !item.name);
+}
+
+function select(i) {
+  cur = items.length ? clamp(i, 0, items.length - 1) : -1;
+  items.forEach((it, k) => it.el.classList.toggle('sel', k === cur));
+  if (url) URL.revokeObjectURL(url);
+  if (cur < 0) { $('wrap').style.display = 'none'; $('name').value = ''; return; }
+  const item = items[cur];
+  url = URL.createObjectURL(item.file);
+  $('view').src = url;
+  $('name').value = item.name;
+  item.el.scrollIntoView({block: 'nearest'});
+}
+
+function fit() {
+  const v = $('view'), st = $('stage');
+  if (cur < 0 || !v.naturalWidth) return;
+  const s = Math.min((st.clientWidth - 30) / v.naturalWidth, (st.clientHeight - 30) / v.naturalHeight);
+  v.style.width = v.naturalWidth * s + 'px';
+  v.style.height = v.naturalHeight * s + 'px';
+  $('wrap').style.display = 'block';
+  place($('box'), items[cur].box);
+}
+
+function setBox(box) {
+  if (cur < 0) return;
+  const item = items[cur];
+  item.box = box; item.read = false;
+  place($('box'), box); refresh(item);
+}
+
+for (const h of ['tl','t','tr','r','br','b','bl','l']) {
+  const d = document.createElement('i');
+  d.dataset.h = h;
+  d.style.left = h.includes('l') ? '0' : h.includes('r') ? '100%' : '50%';
+  d.style.top = h.includes('t') ? '0' : h.includes('b') ? '100%' : '50%';
+  $('box').append(d);
+}
+
+const point = e => {
+  const r = $('wrap').getBoundingClientRect();
+  return {x: clamp((e.clientX - r.left) / r.width, 0, 1), y: clamp((e.clientY - r.top) / r.height, 0, 1)};
+};
+$('stage').onpointerdown = e => {
+  if (cur < 0) return;
+  const mode = e.target.dataset.h || (e.target.id === 'box' ? 'move' : 'new');
+  drag = {mode, start: point(e), box: {...items[cur].box}};
+  $('stage').setPointerCapture(e.pointerId);
+};
+$('stage').onpointermove = e => {
+  if (!drag) return;
+  const p = point(e), m = drag.mode, s = drag.start;
+  let {l, t, r, b} = drag.box;
+  if (m === 'move') {
+    const dx = clamp(p.x - s.x, -l, 1 - r), dy = clamp(p.y - s.y, -t, 1 - b);
+    l += dx; r += dx; t += dy; b += dy;
+  } else if (m === 'new') {
+    [l, r, t, b] = [s.x, p.x, s.y, p.y];
+  } else {
+    if (m.includes('l')) l = p.x;
+    if (m.includes('r')) r = p.x;
+    if (m.includes('t')) t = p.y;
+    if (m.includes('b')) b = p.y;
+  }
+  const box = {l: Math.min(l, r), r: Math.max(l, r), t: Math.min(t, b), b: Math.max(t, b)};
+  if (box.r - box.l > 0.02 && box.b - box.t > 0.02) setBox(box);
+};
+$('stage').onpointerup = $('stage').onpointercancel = () => drag = null;
+
+async function cropped(item, minWidth = 0) {
+  const bmp = await createImageBitmap(item.file), {l, t, r, b} = item.box;
+  const w = (r - l) * bmp.width, h = (b - t) * bmp.height;
+  const s = Math.max(1, Math.min(2, minWidth / w));
+  const c = canvas(w * s, h * s);
+  c.getContext('2d').drawImage(bmp, l * bmp.width, t * bmp.height, w, h, 0, 0, c.width, c.height);
+  bmp.close();
+  return c;
+}
+
+// Captions (at the start of a line) win over mentions inside a sentence
+function figureName(text) {
+  const num = String.raw`fig(?:ure|\.)?\s*(\d+(?:\s*[.\-–]\s*\d+)*[a-z]?)\b`;
+  const captions = [...text.matchAll(new RegExp(String.raw`^\W*` + num, 'gim'))];
+  const found = captions.length ? captions : [...text.matchAll(new RegExp(String.raw`\b` + num, 'gi'))].slice(0, 1);
+  const numbers = [...new Set(found.map(m => m[1].replace(/\s/g, '').replace(/–/g, '-')))];
+  return numbers.length ? 'Figure ' + numbers.join(' & ') : '';
+}
+
+async function runOCR() {
+  const todo = items.filter(i => !i.manual && !i.read);
+  if (!todo.length) return say('Nothing new to read.');
+  say('Starting OCR (first time downloads the language data)...');
+  const worker = await Tesseract.createWorker('eng');
+  let n = 0;
+  for (const item of todo) {
+    say(`Reading ${++n}/${todo.length}...`);
+    try {
+      const {data} = await worker.recognize(await cropped(item, 1600));
+      if (!item.manual) item.name = figureName(data.text);
+      item.read = true;
+      refresh(item);
+      if (items[cur] === item) $('name').value = item.name;
+    } catch (e) { console.error(e); }
+  }
+  await worker.terminate();
+  say(`OCR finished. ${items.filter(i => !i.name).length} without a figure number (yellow).`);
+}
+
+async function outputs(write) {
+  const used = new Set();
+  let n = 0;
+  for (const item of items) {
+    say(`Saving ${++n}/${items.length}...`);
+    const jpg = item.file.type === 'image/jpeg', ext = jpg ? '.jpg' : '.png';
+    const base = (item.name || 'unnamed_' + String(n).padStart(3, '0')).replace(/[\\/:*?"<>|]/g, '-').trim();
+    const c = await cropped(item);
+    const blob = await new Promise(res => c.toBlob(res, jpg ? 'image/jpeg' : 'image/png', 0.95));
+    if (!blob) throw new Error('Could not create ' + base);
+    await write(base, ext, blob, used);
+  }
+}
+
+async function unique(base, ext, used, exists) {
+  let name = base + ext, k = 2;
+  while (used.has(name.toLowerCase()) || await exists(name)) name = `${base} (${k++})${ext}`;
+  used.add(name.toLowerCase());
+  return name;
+}
+
+async function saveFolder() {
+  if (!window.showDirectoryPicker) return say('This browser can’t write to a folder. Use Save ZIP.');
+  const dir = await showDirectoryPicker({mode: 'readwrite'});
+  await outputs(async (base, ext, blob, used) => {
+    const name = await unique(base, ext, used, f => dir.getFileHandle(f).then(() => true, e => e.name !== 'NotFoundError'));
+    const out = await (await dir.getFileHandle(name, {create: true})).createWritable();
+    await out.write(blob); await out.close();
+  });
+  say(`Saved ${items.length} images.`);
+}
+
+async function saveZip() {
+  const zip = new JSZip();
+  await outputs(async (base, ext, blob, used) => zip.file(await unique(base, ext, used, async () => false), blob));
+  say('Building ZIP...');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(await zip.generateAsync({type: 'blob'}));
+  a.download = 'figures.zip';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  say('ZIP downloaded as figures.zip.');
+}
+
+// Run one long job at a time, with editing of the list locked
+async function job(fn) {
+  if (busy) return;
+  busy = true;
+  const locked = ['addBtn','del','ocr','save','zip'];
+  locked.forEach(id => $(id).disabled = true);
+  try { await fn(); }
+  catch (e) { say(e.name === 'AbortError' ? 'Cancelled.' : 'Error: ' + (e.message || e)); }
+  locked.forEach(id => $(id).disabled = false);
+  busy = false;
+}
+
+$('addBtn').onclick = () => $('files').click();
+$('files').onchange = e => { const f = [...e.target.files]; e.target.value = ''; job(() => add(f)); };
+$('view').onload = fit;
+onresize = fit;
+$('prev').onclick = () => select(cur - 1);
+$('next').onclick = () => select(cur + 1);
+$('auto').onclick = async () => {
+  if (cur < 0) return;
+  const item = items[cur], bmp = await createImageBitmap(item.file);
+  if (items[cur] === item) setBox(findPage(bmp));
+  bmp.close();
+};
+$('full').onclick = () => setBox({l: 0, t: 0, r: 1, b: 1});
+$('del').onclick = () => {
+  if (cur < 0 || busy) return;
+  items[cur].el.remove(); items.splice(cur, 1); select(cur);
+};
+$('name').oninput = e => {
+  if (cur < 0) return;
+  Object.assign(items[cur], {name: e.target.value, manual: e.target.value !== ''});
+  refresh(items[cur]);
+};
+$('ocr').onclick = () => job(runOCR);
+$('save').onclick = () => job(saveFolder);
+$('zip').onclick = () => job(saveZip);
+onkeydown = e => {
+  if (e.target.tagName === 'INPUT') return;
+  if (e.key === 'ArrowLeft') select(cur - 1);
+  if (e.key === 'ArrowRight') select(cur + 1);
+};
+onbeforeunload = e => { if (items.length) e.preventDefault(); };
+</script>
+</body>
+</html>
